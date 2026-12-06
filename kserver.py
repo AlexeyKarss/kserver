@@ -11,13 +11,13 @@ Then open http://localhost:8000/
 from __future__ import annotations
 
 import argparse
+from email.parser import BytesParser
+from email.policy import default
 import html
-import io
 import json
 import os
 import posixpath
 import re
-import shutil
 import sys
 import threading
 import time
@@ -29,7 +29,6 @@ from pathlib import Path
 
 DEFAULT_PORT = 8000
 MAX_UPLOAD_SIZE = 1024 * 1024 * 1024
-CHUNK_SIZE = 64 * 1024
 MAX_CHAT_MESSAGES = 200
 
 
@@ -73,6 +72,13 @@ def sanitize_filename(raw_name: str, fallback: str = "upload.bin") -> str:
 
 class KServerHandler(SimpleHTTPRequestHandler):
     server_version = "KServer/0.1"
+    extensions_map = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".csv": "text/csv; charset=utf-8",
+        ".log": "text/plain; charset=utf-8",
+        ".md": "text/markdown; charset=utf-8",
+        ".txt": "text/plain; charset=utf-8",
+    }
 
     def __init__(self, *args, directory: str | None = None, **kwargs):
         self.root = Path(directory or os.getcwd()).resolve()
@@ -274,6 +280,26 @@ class KServerHandler(SimpleHTTPRequestHandler):
       overflow-wrap: anywhere;
       line-height: 1.45;
     }}
+    .upload-status {{
+      display: none;
+      gap: 8px;
+      color: #55594d;
+    }}
+    .upload-status.is-visible {{
+      display: grid;
+    }}
+    .progress {{
+      height: 10px;
+      overflow: hidden;
+      border-radius: 6px;
+      background: #d8dbd0;
+    }}
+    .progress-bar {{
+      width: 0%;
+      height: 100%;
+      background: #2f855a;
+      transition: width 120ms linear;
+    }}
     @media (max-width: 640px) {{
       header, .inline {{
         display: grid;
@@ -327,10 +353,14 @@ class KServerHandler(SimpleHTTPRequestHandler):
 
     <section>
       <h2>Загрузить файл</h2>
-      <form class="inline" action="/__upload__" method="post" enctype="multipart/form-data">
+      <form class="inline" id="upload-form" action="/__upload__" method="post" enctype="multipart/form-data">
         <input type="file" name="file" multiple required>
-        <button type="submit">Загрузить</button>
+        <button type="submit" id="upload-button">Загрузить</button>
       </form>
+      <div class="upload-status" id="upload-status" aria-live="polite">
+        <div class="progress"><div class="progress-bar" id="upload-progress"></div></div>
+        <div id="upload-text">Ожидание файла</div>
+      </div>
     </section>
 
     <section>
@@ -344,6 +374,57 @@ class KServerHandler(SimpleHTTPRequestHandler):
       </form>
     </section>
   </main>
+  <script>
+    const uploadForm = document.querySelector("#upload-form");
+    const uploadButton = document.querySelector("#upload-button");
+    const uploadStatus = document.querySelector("#upload-status");
+    const uploadProgress = document.querySelector("#upload-progress");
+    const uploadText = document.querySelector("#upload-text");
+
+    uploadForm.addEventListener("submit", (event) => {{
+      event.preventDefault();
+      const files = uploadForm.querySelector('input[type="file"]').files;
+      if (!files.length) {{
+        return;
+      }}
+
+      const request = new XMLHttpRequest();
+      uploadStatus.classList.add("is-visible");
+      uploadProgress.style.width = "0%";
+      uploadText.textContent = "Загрузка началась";
+      uploadButton.disabled = true;
+
+      request.upload.addEventListener("progress", (progressEvent) => {{
+        if (!progressEvent.lengthComputable) {{
+          uploadText.textContent = "Загрузка идет";
+          return;
+        }}
+        const percent = Math.round((progressEvent.loaded / progressEvent.total) * 100);
+        uploadProgress.style.width = `${{percent}}%`;
+        uploadText.textContent = `Загружено ${{percent}}%`;
+      }});
+
+      request.addEventListener("load", () => {{
+        uploadButton.disabled = false;
+        if (request.status >= 200 && request.status < 300) {{
+          uploadProgress.style.width = "100%";
+          uploadText.textContent = "Загрузка завершена";
+          setTimeout(() => window.location.reload(), 650);
+          return;
+        }}
+        uploadText.textContent = "Ошибка загрузки";
+      }});
+
+      request.addEventListener("error", () => {{
+        uploadButton.disabled = false;
+        uploadText.textContent = "Ошибка сети при загрузке";
+      }});
+
+      request.open("POST", "/__upload__");
+      request.setRequestHeader("X-Requested-With", "XMLHttpRequest");
+      request.send(new FormData(uploadForm));
+    }});
+  </script>
 </body>
 </html>"""
         self.send_html(body)
@@ -540,14 +621,21 @@ class KServerHandler(SimpleHTTPRequestHandler):
             return
 
         body = self.rfile.read(length)
-        saved = self.save_multipart_files(body, boundary.encode("utf-8"))
+        saved = self.save_multipart_files(body, content_type)
+        wants_json = self.headers.get("X-Requested-With") == "XMLHttpRequest"
         if not saved:
+            if wants_json:
+                self.send_json({"ok": False, "message": "Файл не выбран"}, HTTPStatus.BAD_REQUEST)
+                return
             self.redirect_home("Файл не выбран")
             return
 
         names = ", ".join(saved[:3])
         if len(saved) > 3:
             names += f" и еще {len(saved) - 3}"
+        if wants_json:
+            self.send_json({"ok": True, "saved": saved, "message": f"Загружено: {names}"})
+            return
         self.redirect_home(f"Загружено: {names}")
 
     def read_content_length(self) -> int | None:
@@ -563,39 +651,42 @@ class KServerHandler(SimpleHTTPRequestHandler):
 
         return length
 
-    def save_multipart_files(self, body: bytes, boundary: bytes) -> list[str]:
+    def save_multipart_files(self, body: bytes, content_type: str) -> list[str]:
         saved: list[str] = []
-        separator = b"--" + boundary
 
-        for part in body.split(separator):
-            part = part.strip()
-            if not part or part == b"--":
-                continue
-            if part.endswith(b"--"):
-                part = part[:-2].rstrip()
+        message = BytesParser(policy=default).parsebytes(
+            b"Content-Type: "
+            + content_type.encode("utf-8", errors="replace")
+            + b"\r\nMIME-Version: 1.0\r\n\r\n"
+            + body
+        )
 
-            headers_blob, _, payload = part.partition(b"\r\n\r\n")
-            if not payload:
-                continue
-
-            headers = headers_blob.decode("utf-8", errors="replace")
-            filename_match = re.search(r'filename="([^"]*)"', headers)
-            if not filename_match:
+        for part in message.iter_parts():
+            filename = part.get_filename()
+            if filename is None:
                 continue
 
-            filename = sanitize_filename(filename_match.group(1))
+            filename = sanitize_filename(filename)
             if not filename:
                 continue
 
-            if payload.endswith(b"\r\n"):
-                payload = payload[:-2]
+            payload = part.get_payload(decode=True)
+            if payload is None:
+                payload = b""
 
             target = unique_path(self.root / filename)
-            with target.open("wb") as output:
-                shutil.copyfileobj(io.BytesIO(payload), output, CHUNK_SIZE)
+            target.write_bytes(payload)
             saved.append(target.name)
 
         return saved
+
+    def send_json(self, payload: dict[str, object], status: HTTPStatus = HTTPStatus.OK) -> None:
+        encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
 
     def redirect_home(self, message: str) -> None:
         query = urllib.parse.urlencode({"message": message})
